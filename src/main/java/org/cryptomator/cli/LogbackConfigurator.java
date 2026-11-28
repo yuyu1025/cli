@@ -1,6 +1,7 @@
 package org.cryptomator.cli;
 
 import ch.qos.logback.classic.Level;
+import org.slf4j.LoggerFactory;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.encoder.PatternLayoutEncoder;
@@ -18,6 +19,23 @@ public class LogbackConfigurator extends ContextAwareBase implements Configurato
 
     public static final AtomicReference<LogbackConfigurator> INSTANCE = new AtomicReference<>();
 
+    /**
+     * Configures logback without relying on the {@link Configurator} ServiceLoader SPI.
+     * The SPI registration is dropped from the native image, because during image building it causes
+     * logback to be initialized at build time, which trips GraalVM's "System.out was changed" check.
+     */
+    public static void ensureConfigured() {
+        if (INSTANCE.get() != null) {
+            return;
+        }
+        // logback initializes itself lazily, before our own configuration can run. Silence its
+        // reflection-based fallback configuration, which only produces "status" noise inside the image.
+        System.setProperty("logback.statusListenerClass", "ch.qos.logback.core.status.NopStatusListener");
+        var context = (LoggerContext) LoggerFactory.getILoggerFactory();
+        context.reset();
+        new LogbackConfigurator().configure(context);
+    }
+
     private static final Map<String, Level> DEFAULT_LOG_LEVELS = Map.of( //
             Logger.ROOT_LOGGER_NAME, Level.INFO, //
             "org.cryptomator", Level.INFO, //
@@ -32,13 +50,20 @@ public class LogbackConfigurator extends ContextAwareBase implements Configurato
 
     @Override
     public ExecutionStatus configure(LoggerContext context) {
+        if (INSTANCE.get() != null) {
+            // already configured, e.g. explicitly via ensureConfigured()
+            return ExecutionStatus.DO_NOT_INVOKE_NEXT_IF_ANY;
+        }
         var encoder = new PatternLayoutEncoder();
         encoder.setContext(context);
-        encoder.setPattern("[%thread] %highlight(%-5level) %cyan(%logger{15}) - %msg %n");
+        var nativeImage = System.getProperty("org.graalvm.nativeimage.imagecode") != null;
+        encoder.setPattern(nativeImage ? "[%thread] %-5level %logger{15} - %msg %n" //
+                : "[%thread] %highlight(%-5level) %cyan(%logger{15}) - %msg %n");
         encoder.start();
 
         var stdout = new ConsoleAppender<ILoggingEvent>();
-        stdout.setWithJansi(true);
+        // Jansi installs a native library and replaces System.out; neither works inside a GraalVM native image
+        stdout.setWithJansi(System.getProperty("org.graalvm.nativeimage.imagecode") == null);
         stdout.setContext(context);
         stdout.setName("STDOUT");
         stdout.setEncoder(encoder);
