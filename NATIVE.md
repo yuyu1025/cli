@@ -1,0 +1,219 @@
+# Building a GraalVM native image of Cryptomator CLI
+
+This document describes how this fork builds a self-contained native binary of the CLI with
+GraalVM Native Image, which upstream build steps are involved, why the upstream
+`feature/native-cli` branch was not reused, and what the resulting binary can and cannot do.
+
+Target: `x86_64 Linux`, GraalVM Community JDK 25 (`native-image` 25.0.5.1), JDK 25 toolchain.
+
+## Quick start
+
+```bash
+export JAVA_HOME=/path/to/graalvm-community-25
+export PATH="$JAVA_HOME/bin:$PATH"
+./mvnw -B -Pnative -DskipTests package
+./target/cryptomator-cli --help
+```
+
+Output: `target/cryptomator-cli`, a single ~45 MB executable with no JVM dependency.
+The intermediate fat jar is `target/cli-0.7.0-SNAPSHOT-native-bundle.jar`.
+
+Runtime requirements for the produced binary are the same as for the JVM build, minus the JVM:
+
+- WebDAV mounting (`FallbackMounter`, `LinuxGioMounter`): none beyond `glibc`.
+- FUSE mounting (`LinuxFuseMountProvider`): `libfuse3` plus a usable `/dev/fuse` and
+  `fusermount3` with `CAP_SYS_ADMIN`.
+
+## Why not simply reuse upstream `feature/native-cli`
+
+Upstream experimented with this and parked it ("currently on hold") on GraalVM 22, where the
+Foreign Function API in Native Image lacked `Arena.ofShared` and upcall handlers, which jfuse
+needs. That branch also depends on a patched `cryptofs` 2.8.0-SNAPSHOT, JDK 22 and GraalVM 22,
+so it does not apply to the current `develop` tree (JDK 25, `cryptofs` 2.8.0 release, jfuse 0.7.3).
+
+GraalVM 25 does support upcalls on x64 Linux and does not require a shared arena in the jfuse
+version used here, so the FFI path works without the upstream `cryptofs` patch. What was needed
+instead: build-time initialization hygiene, SPI registration, and reachability metadata.
+
+## Changes in this fork
+
+1. `pom.xml`
+   - exec plugin now uses `${java.home}/bin/java` instead of `java`; otherwise annotation
+     processing for picocli runs on whatever JDK is first on `PATH`.
+   - new `native` profile: `maven-shade-plugin` produces a fat jar, then `exec` invokes
+     `build_native.sh`. Shade filters out `module-info.class`, signatures, and – for the
+     `org.cryptomator:cryptofs` artifact only – the `java.nio.file.spi.FileSystemProvider`
+     service file.
+2. `build_native.sh` – thin wrapper around `native-image` with the flags the image needs
+   (see below).
+3. `org.cryptomator.cli.LazyCryptoFileSystemProvider` (new) – a `FileSystemProvider` shell for
+   scheme `cryptomator` that lazily creates the real `CryptoFileSystemProvider` on first use.
+   It is registered through the module descriptor and through
+   `META-INF/services/java.nio.file.spi.FileSystemProvider`, and it replaces the cryptofs
+   registration in the fat jar.
+4. `LogbackConfigurator` – no longer registered as a logback `Configurator` SPI (see issue 1),
+   gains an `ensureConfigured()` entry point, keeps ANSI colour only when not running as a
+   native image.
+5. `CryptomatorCli` – the `static` block that configures logging moved above the `LOG` field,
+   so the logger is created after the appender configuration exists.
+6. `src/main/resources/META-INF/native-image/org.cryptomator/cli/reachability-metadata.json.gz.b64`
+   – a base64-wrapped gzip of `reachability-metadata.json`; `build_native.sh` unwraps it next to
+   the bundle and adds that directory to the image classpath. Contents are the merged output of
+   three `native-image-agent` runs (`list-mounters`, `create`, `unlock` over WebDAV, `unlock`
+   over FUSE) plus hand-written entries: logback `NopStatusListener`, 264 Caffeine cache classes
+   with their `FACTORY` field, jfuse generated bindings, and 14 upcall / 16 downcall foreign
+   descriptors.
+
+## Problems solved, in order of appearance
+
+| Symptom | Root cause | Fix |
+| --- | --- | --- |
+| `System.out was changed during image building` | The logback `Configurator` SPI file caused logback to initialise during image build and swap `System.out` | Drop the SPI registration; configure logging explicitly from `CryptomatorCli` |
+| `CryptoFileSystemProvider` found in image heap, marked run-time initialised | The JDK `FileSystemProvider` registry is build-time initialised and instantiates every registered provider; cryptofs' constructor calls `SecureRandom.getInstanceStrong()`, which would bake a build-machine PRNG seed into the image | Register a lazy provider shell instead, exclude the cryptofs SPI file from the fat jar |
+| `Unknown module: org.cryptomator.frontend.fuse` from `native-maven-plugin` | Plugin resolves modules against the image classpath, which does not contain that module name | Replace the plugin with an explicit `native-image` invocation (`build_native.sh`) |
+| exec plugin mangles `-cp`/`-o` arguments | exec duplicates arguments for spaced values | Keep the argument set inside the shell script |
+| `ClassNotFoundException: com.github.benmanes.caffeine.cache.SI` | Caffeine resolves its generated cache implementation via `Class.forName`/`Lookup.findConstructor` | Register all `S*`/`P*` cache classes with `allDeclaredConstructors` |
+| `MissingReflectionRegistrationError` on `SI.FACTORY` | Caffeine reads the static `FACTORY` field reflectively | Add `fields: [{name: FACTORY}]` for those classes |
+| `NoSuchMethodException: ...fuse_operations$access$Function.apply(MemorySegment, int)` | jfuse's generated callback interfaces were not reachable for `invokeInterface` linkage | Register the `org.cryptomator.jfuse.*` classes with `allDeclaredMethods` |
+| `MissingForeignRegistrationError: Cannot perform downcall with leaf type (long,long,int)int` | Foreign descriptors must be declared explicitly in Native Image until the API stabilises | Collect them with `native-image-agent` on the JVM and merge into `reachability-metadata.json` |
+
+Build flags used:
+
+```bash
+native-image -cp <fat-jar> -o <binary> -J-Xmx2600m -O2 -march=armv8.1-a+aes \
+  -H:+UnlockExperimentalVMOptions -H:+ForeignAPISupport \
+  -H:+ReportExceptionStackTraces --enable-native-access=ALL-UNNAMED \
+  --initialize-at-build-time=org.cryptomator.cli.LazyCryptoFileSystemProvider \
+  org.cryptomator.cli.CryptomatorCli
+```
+
+`-march=armv8.1-a+aes` only applies to AArch64 (see below); on AMD64 the default `x86-64-v3`
+already covers AES-NI. `-O2` yields a 45 MB image here — `-Ob` came out slightly larger (48 MB)
+and no faster on the crypto path. Peak build memory stays under ~3 GB.
+
+## Measurements
+
+Same host, 2 vCPU, 4 GB, 512 KiB random payloads over the loopback WebDAV mount,
+`FallbackMounter`.
+
+| Metric | Native image | JVM (module path) |
+| --- | --- | --- |
+| `--version` wall time | 19–20 ms | 533–654 ms |
+| Peak RSS for `--version` | 20 MB | 125–127 MB |
+| WebDAV write, 10 files × 512 KiB | 285–307 ms | 230–527 ms |
+| WebDAV read, 10 files × 512 KiB | 270–279 ms | 202–213 ms |
+| Distribution size | one 45 MB binary | 44 KB jar + 18 MB modules + 0.7 MB libs |
+
+Startup and resident memory are the real wins (25× faster start, ~6× smaller footprint at
+rest). Steady-state throughput is unchanged within noise, as expected: the crypto and virtual
+file system work happens inside cryptolib/cryptofs either way, and AOT does not remove the
+allocation and copying costs that dominate small-file I/O. `--version` prints `SNAPSHOT`
+in both builds; that comes from the fallback value in `CryptomatorCli`, not from the native
+image.
+
+## Verified behaviour
+
+- `create` on the native binary produces a Vault Format 8 vault the JVM build can unlock, and
+  files written through the native WebDAV mount are readable through the JVM build
+  (`a.txt`, `dir1/b.txt` round-tripped across implementations).
+- `list-mounters` reports all three mount providers.
+- `unlock` with `FallbackMounter` serves `PUT`/`GET`/`MKCOL`/`PROPFIND` correctly, with
+  payloads byte-identical on read-back.
+- `unlock` with `LinuxFuseMountProvider` was exercised end to end inside a privileged
+  `linux/arm64` container (`ubuntu:24.04`, `libfuse3` 3.14.0, `/dev/fuse` available): mount,
+  `ls`, `mkdir`, `write`, read-back and graceful unmount all succeed. The JVM build behaves
+  identically in the same container.
+
+### Native-image FUSE fix: forced single-threaded loop
+
+GraalVM Native Image cannot service libfuse upcalls from the native threads created by
+libfuse's multithreaded event loop (`fuse_loop_mt`). The mount point is established, but the
+first filesystem operation (`ls`/`readdir`) hangs forever in kernel D state and no log output
+is produced — the Java upcall stub never returns. This is a Substrate-VM limitation with
+upcalls originating from arbitrary native pthreads (HotSpot handles this fine), reproducible
+with both native-image 25.0.2 and 25.0.5.1, and is **not** present in the JVM build.
+
+`MountSetup.prepareMountBuilder` therefore prepends the `-s` flag (libfuse single-threaded
+loop) automatically when running in a native image with any jfuse-based mounter — every mount
+provider shipped by `fuse-nio-adapter` lives in `org.cryptomator.frontend.fuse.mount` and
+selects its loop the same way (`fuse_loop_mt` unless `-s` is in the mount flags), on libfuse
+(Linux), macFUSE and FUSE-T (macOS) and WinFsp (Windows) alike. This routes FUSE callbacks
+through the mounting Java thread, where the upcall works. WebDAV mounts never receive the flag,
+and the JVM build is untouched, so its default multithreaded loop stays in place.
+
+Only the Linux path could be exercised end to end here; the macOS and Windows branches are
+covered by the same code path but have not been verified on real hardware.
+
+### AArch64 needs `-march=...+aes`
+
+The default AArch64 target of native-image is `armv8.1-a`, which does **not** imply the crypto
+extensions. Without them AES/GCM falls back to a software implementation and the binary moves
+data at ~42 MB/s while pinning one core, instead of ~550 MB/s. `build_native.sh` therefore adds
+`-march=armv8.1-a+aes` on AArch64 (override with `NATIVE_MARCH=`). `+aes` is supported by every
+ARMv8.1+ server core; `NATIVE_MARCH=native` is faster still but ties the binary to the build
+host's CPU. On AMD64 nothing changes: the default `x86-64-v3` already enables AES-NI/PCLMUL.
+
+## Performance
+
+Measured in a 10 vCPU `linux/arm64` VM (`ubuntu:24.04`, libfuse 3.14, page cache dropped before
+every read), same vault, same 64 MiB file, one run per cell after a warm-up read:
+
+| workload | JVM, `fuse_loop_mt` | JVM, `-s` | native `-s`, default march | native `-s`, `+aes` |
+|---|---|---|---|---|
+| 64 MiB sequential read | 0.12 s (538 MB/s) | 0.11 s (604 MB/s) | 1.55 s (41 MB/s) | 0.10 s (550 MB/s) |
+| 512 MiB, 8 readers in parallel | 0.41 s (1.24 GB/s) | 0.79 s (648 MB/s) | 12.5 s (39 MB/s) | 0.80 s (640 MB/s) |
+
+Reading of this table:
+
+- The forced `-s` is cheap: ~1.0× on a single stream, ~2× with eight concurrent readers. Metadata
+  and small-file operations are unaffected (500 × 4 KiB writes: 0.51 s native vs 1.00 s JVM).
+- The `-march` gap was worth 11-13×, i.e. far more than the loop ever costs. It is a build flag
+  issue, not a runtime limitation.
+- A native image can only use the cores it is given work for: with `-s` all FUSE requests are
+  serviced by one thread, so parallel readers see ~1 core of throughput where the JVM build's
+  multithreaded loop spreads them out.
+
+### On a small real server (3 vCPU, Ampere Neoverse-N1)
+
+Native images get picked for machines that have little to spare, so the numbers were re-measured
+on a 3 vCPU / 16 GiB Oracle A1 instance (Ampere Altra, `aes` + `pmull`), with the JVM build as a
+control. Same vault, same 256 MiB file, page cache dropped, median of five runs after warm-up:
+
+| workload / metric | native `-s` | JVM, `fuse_loop_mt` | JVM, `-s` |
+|---|---|---|---|
+| sequential read | 417 MB/s | 749-815 MB/s | 651 MB/s |
+| 8 readers in parallel | 415 MB/s | 686-907 MB/s | 503 MB/s |
+| cores used, 8 readers | **0.96** | 2.25 | 1.49 |
+| peak RSS | **136 MB** | 336 MB | 336 MB |
+| `--version`, cold | 0.01 s | 0.91 s | 0.80 s |
+| mount ready | 1.1 s | 2.3 s | 2.4 s |
+| threads while mounted | 6 | 33 | 23 |
+
+Two things stand out:
+
+- The native binary **never exceeds one core**. Eight concurrent readers still average 0.96 cores,
+  and idle CPU is exactly zero (the loop blocks in `poll`), so on a three-core box it can occupy at
+  most a third of the machine and leaves the rest to other services. Peak RSS stayed at 136 MB even
+  after writing 3000 small files and re-reading the directory - nothing grows over time.
+- Per-core crypto throughput is lower than HotSpot's on this core: 417 MB/s per core against about
+  690 MB/s. The binary does contain `aese`/`aesmc`/`pmull` (210/195/69 instructions), so AES is
+  hardware-accelerated; the gap sits in the GCM driver, which HotSpot intrinsifies further than
+  GraalVM does on AArch64. On Apple silicon the two builds landed within 5% of each other, so this
+  is a server-core effect rather than a general property.
+
+Net effect on such a machine: about half the throughput of the JVM build, in exchange for a third
+of the cores, 40% of the memory and near-instant start-up.
+
+## Known limitations
+
+- FUSE runs single-threaded in the native image (forced `-s`). Correctness is unaffected;
+  concurrent FUSE throughput tops out around one core's worth (~650 MB/s on Apple silicon,
+  ~420 MB/s on a Neoverse-N1 core) where the JVM build's multithreaded loop scales further.
+- The image is 45 MB, ~8 MB of which exists only to make the optional FUSE path reachable.
+  Dropping the jfuse reachability entries yields a ~37 MB binary that can do everything except
+  FUSE.
+- Native Image still keeps the `java.security` providers, so the binary is not hardened
+  against memory forensics in the way a Rust implementation could be; decrypted data lives in
+  ordinary heap. That limitation is inherited from the Java design, not introduced by AOT.
+- The image is bound to the platform and CPU baseline it was built for (Linux x86_64 or aarch64
+  here); other platforms need their own build host, and a `+aes` binary needs an ARMv8.1+ core.
