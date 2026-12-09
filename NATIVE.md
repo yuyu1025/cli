@@ -14,24 +14,44 @@ GraalVM Native Image, which upstream build steps are involved, why the upstream
 
 ## Quick start for the historical JDK 25 prototype
 
-Target: Linux, GraalVM Community on JDK 25. These commands are for the
-[original prototype revision](https://github.com/yuyu1025/cli/commit/a8d2387e88d3c272d952ee64c196a1a603ff0f3d).
+Target: Linux (`x86_64` or `aarch64`), **Oracle GraalVM for JDK 25 (GFTC)** (verified on
+`25.6.5.1-graal` / Oracle JDK `25.0.5.1`). These commands are for the
+[original prototype revision](https://github.com/yuyu1025/cli/commit/a8d2387e88d3c272d952ee64c196a1a603ff0f3d)
+with current `MountSetup.java`, `reachability-metadata.json.gz.b64`, and `build_native.sh`:
 
 ```bash
-export JAVA_HOME=/path/to/graalvm-community-25
+export JAVA_HOME=/path/to/oracle-graalvm-25
 export PATH="$JAVA_HOME/bin:$PATH"
 ./mvnw -B -Pnative -DskipTests package
-./target/cryptomator-cli --help
+./target/native/cryptomator-cli --help
 ```
 
-Output: `target/cryptomator-cli` in that historical revision (`target/native/cryptomator-cli`
-on this branch so it does not collide with the `jpackage` app-image directory
-`target/cryptomator-cli`), a single ~45 MB executable with no JVM dependency.
-The intermediate fat jar is `target/cli-0.7.0-SNAPSHOT-native-bundle.jar`.
+Output: `target/native/cryptomator-cli` (`target/cryptomator-cli` in the historical prototype
+revision before the path was separated from the `jpackage` app-image directory), a single
+~42 MiB executable with no JVM dependency. The intermediate fat jar is
+`target/cli-0.7.0-SNAPSHOT-native-bundle.jar`, and collected PGO profiles are kept in
+`target/native/pgo/*.iprof` for inspection or reuse.
+
+Build prerequisites on Linux:
+
+- C/C++ linker toolchain and zlib headers (`gcc`, `g++` / `libstdc++-dev`, `zlib1g-dev`; `--gc=G1`
+  links against `libstdc++`).
+- `curl` for WebDAV PGO training, plus `fuse3` (`/dev/fuse` + `CAP_SYS_ADMIN`) so PGO training
+  also profiles the multithreaded FUSE path (`LinuxFuseMountProvider`).
+- ~8 GiB available RAM for the `--pgo-instrument` stage (peak RSS ~7.5 GiB; the final `-O3 --pgo`
+  stage peaks at ~3.2 GiB).
+
+To build with open-source **GraalVM Community Edition** (GPLv2 + Classpath Exception) instead of
+Oracle GraalVM (GFTC), disable the Oracle-only features explicitly:
+
+```bash
+NATIVE_GC=serial NATIVE_PGO=off NATIVE_OPT=-O2 ./mvnw -B -Pnative -DskipTests package
+```
 
 Runtime requirements for the produced binary are the same as for the JVM build, minus the JVM:
 
-- WebDAV mounting (`FallbackMounter`, `LinuxGioMounter`): none beyond `glibc`.
+- WebDAV mounting (`FallbackMounter`, `LinuxGioMounter`): `glibc` and `libstdc++.so.6` (the latter
+  only when built with `--gc=G1`; `NATIVE_GC=serial` drops `libstdc++.so.6`).
 - FUSE mounting (`LinuxFuseMountProvider`): `libfuse3` plus a usable `/dev/fuse` and
   `fusermount3` with `CAP_SYS_ADMIN`.
 
@@ -94,10 +114,24 @@ instead: build-time initialization hygiene, SPI registration, and reachability m
 | `MalformedURLException: Accessing a URL protocol that was not enabled` (`http`) on WebDAV `unlock` | `webdav-nio-adapter`'s `AbstractMountBuilder` validates `volumeId` and loopback host via `new URL("http", ...)` and Native Image disables the `http` URL stream handler by default | Pass `--enable-url-protocols=http` to `native-image` in `build_native.sh` |
 | Software AES-GCM (~35 MiB/s) on AMD64 under default `-march=x86-64-v3` | GraalVM's `x86-64-v3` baseline omits `AES` and `CLMUL` (`objdump` confirms 0 `aesenc`/`pclmulqdq` instructions) | Default to `-march=haswell` (`x86-64-v3 + AES + CLMUL`, 277 hardware crypto instructions) on AMD64 in `build_native.sh` |
 
-Build flags used:
+Build flags and 3-stage PGO pipeline in `build_native.sh`:
 
 ```bash
-native-image -cp <fat-jar> -o <binary> -J-Xmx2600m -O2 -march=<arch-default> \
+# Stage 1: instrumented binary (sampling + counter instrumentation)
+native-image -cp <fat-jar>:<metadata> -o <pgo-dir>/cryptomator-cli-pgo-instrumented \
+  -march=<arch-default> --gc=G1 --pgo-instrument \
+  -H:+UnlockExperimentalVMOptions -H:+ForeignAPISupport \
+  -H:+ReportExceptionStackTraces --enable-url-protocols=http \
+  --enable-native-access=ALL-UNNAMED \
+  --initialize-at-build-time=org.cryptomator.cli.LazyCryptoFileSystemProvider \
+  org.cryptomator.cli.CryptomatorCli
+
+# Stage 2: representative training (create + WebDAV FallbackMounter + Linux fuse_loop_mt)
+# -> produces create.iprof, webdav.iprof, fuse.iprof via -XX:ProfilesDumpFile=... on SIGTERM
+
+# Stage 3: optimized production binary
+native-image -cp <fat-jar>:<metadata> -o <binary> \
+  -march=<arch-default> --gc=G1 --pgo=create.iprof,webdav.iprof,fuse.iprof -O3 \
   -H:+UnlockExperimentalVMOptions -H:+ForeignAPISupport \
   -H:+ReportExceptionStackTraces --enable-url-protocols=http \
   --enable-native-access=ALL-UNNAMED \
@@ -105,9 +139,27 @@ native-image -cp <fat-jar> -o <binary> -J-Xmx2600m -O2 -march=<arch-default> \
   org.cryptomator.cli.CryptomatorCli
 ```
 
-`build_native.sh` selects `-march=armv8.1-a+aes` on AArch64 and `-march=haswell` on AMD64 (see
-below). `-O2` yields a 59–62 MB image here (with full FUSE reachability) and peak build memory
-stays under ~3 GB.
+`build_native.sh` validates `--gc=G1` and `--pgo-instrument` against `native-image --help` up
+front so GraalVM CE or unsupported platforms fail immediately with explicit override instructions
+instead of silently degrading. During Stage 2, WebDAV training runs before FUSE training on the
+same temporary vault so the encrypted files written over WebDAV guarantee uncached `FUSE_READ`
+upcalls into `jfuse` + `cryptofs` without requiring root `drop_caches`; graceful `SIGTERM`
+unmount triggers SubstrateVM's PGO shutdown hook to flush each `.iprof` cleanly.
+
+Environment overrides (all distinguish unset = default from explicitly empty `VAR=` = omit/disable):
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `NATIVE_MARCH` | `armv8.1-a+aes` (AArch64), `haswell` (AMD64) | Enables hardware AES/CLMUL; set `NATIVE_MARCH=native` for host-specific tuning or `NATIVE_MARCH=` for baseline |
+| `NATIVE_OPT` | `-O3` | Optimization level (`-O3`, `-O2`, `-Ob`, `-Os`, or empty) |
+| `NATIVE_GC` | `G1` on Linux `x86_64`/`aarch64` and macOS `arm64`; unset elsewhere | Multi-threaded G1 GC (requires Oracle GraalVM GFTC + `libstdc++`); set `NATIVE_GC=serial` for lowest RSS |
+| `NATIVE_PGO` | `auto` | `auto` runs the 3-stage pipeline; `off` or empty skips PGO; comma-separated `.iprof` path(s) reuse pre-collected profiles |
+| `NATIVE_XMX` | unset (ergonomic auto-sizing) | `-J-Xmx` cap for `native-image`; left unset by default because `--pgo-instrument` peaks at ~5.5 GiB heap (~7.5 GiB RSS) and thrashes GC at `-J-Xmx4g` |
+
+With Oracle GraalVM `25.6.5.1`, the default `--gc=G1 --pgo -O3` pipeline produces a **42.1 MiB**
+executable (~3m 22s total across all 3 stages on 10 AArch64 cores; Stage 3 alone takes 1m 11s at
+3.23 GiB peak RSS). Without PGO, `-O3` inflates the binary to **89.8 MiB** because aggressive
+inlining applies uniformly to cold code as well as hot paths.
 
 ## Measurements
 
@@ -198,13 +250,53 @@ Both defaults can be overridden with `NATIVE_MARCH=<target>` (e.g. `NATIVE_MARCH
 
 ## Performance
 
-Re-measured end to end with the JDK 25 prototype (`a8d2387` + current `MountSetup.java`,
-`reachability-metadata.json.gz.b64`, and `build_native.sh`) on GraalVM CE 25.0.2 and
-`libfuse 3.16.2` across three hosts (x86_64 server, ARM64 server, and Apple Silicon ARM64 VM).
-All three used the same benchmark script: `tmpfs`-backed vault so cloud block-storage IOPS do not
-mask crypto/FUSE CPU throughput, kernel FUSE page cache dropped (`/proc/sys/vm/drop_caches`) before
+### Oracle GraalVM 25.6.5.1 (GFTC): `--gc=G1` + `--pgo` + `-O3` ablation
+
+Measured end to end on the JDK 25 prototype (`a8d2387` + current `MountSetup.java`,
+`reachability-metadata.json.gz.b64`, and `build_native.sh`) inside an Ubuntu 24.04 Linux
+`aarch64` container on Apple M1 Max (10 vCPU, 15.7 GiB RAM, `libfuse 3.14.0`,
+`-march=armv8.1-a+aes`). Every row used the exact same benchmark harness in one sequential pass:
+`tmpfs`-backed vault (`/dev/shm`), kernel page cache dropped (`/proc/sys/vm/drop_caches`) before
 every read, two warm-up passes, median of five read runs / three write runs, CPU cores from
-`/proc/<pid>/stat`, and peak RSS from `VmHWM`.
+`/proc/<pid>/stat`, peak RSS from `VmHWM`, and parallel `curl` clients for WebDAV GET.
+
+| workload / metric | GraalVM CE 25.6.5.1 (`serial`, `-O2`) | Oracle 25.6.5.1 (`G1`, `-O3`, no PGO) | Oracle 25.6.5.1 (`G1`, `-O3`, WebDAV-only PGO) | Oracle 25.6.5.1 (`serial`, `-O3`, full PGO) | **Oracle 25.6.5.1 (`G1`, `-O3`, full PGO)** | HotSpot JVM 25.0.5.1 (`G1`) |
+|---|---|---|---|---|---|---|
+| binary size | 44.9 MiB | 89.8 MiB | 41.5 MiB | 37.7 MiB | **42.1 MiB** | — |
+| `--version`, cold | 2.8 ms | 4.7 ms | 4.5 ms | 3.6 ms | **5.2 ms** | 244.9 ms |
+| mount ready | 0.29 s | 0.28 s | 0.22 s | 0.24 s | **0.22 s** | 0.81 s |
+| FUSE `1×64 MiB` seq read | 1271.9 MiB/s (1.39 cores) | 1246.3 MiB/s (1.36 cores) | 1157.1 MiB/s (1.27 cores) | 1242.2 MiB/s (1.16 cores) | **1373.0 MiB/s (1.07 cores)** | 1271.2 MiB/s (3.18 cores) |
+| FUSE `8×64 MiB` par read | 4421.0 MiB/s (4.58 cores) | 4562.0 MiB/s (4.63 cores) | 3483.6 MiB/s (4.22 cores) | 4583.3 MiB/s (4.39 cores) | **4753.3 MiB/s (4.64 cores)** | 4517.9 MiB/s (4.68 cores) |
+| FUSE `8×32 MiB` par write | 2751.3 MiB/s (4.08 cores) | 2987.8 MiB/s (4.20 cores) | 2923.6 MiB/s (4.00 cores) | 3144.0 MiB/s (3.81 cores) | **3041.9 MiB/s (3.80 cores)** | 2621.7 MiB/s (4.30 cores) |
+| FUSE peak RSS (`VmHWM`) / threads | 164 MiB / 18 | 412 MiB / 34 | 411 MiB / 33 | 159 MiB / 18 | **344 MiB / 31** | 619 MiB / 43 |
+| WebDAV `8×64 MiB` par GET | 4698.0 MiB/s (122 MiB) | 5100.9 MiB/s (152 MiB) | 5600.0 MiB/s (136 MiB) | 3965.6 MiB/s (113 MiB) | **5898.6 MiB/s (133 MiB)** | 5365.5 MiB/s (408 MiB) |
+
+Key findings from the ablation:
+
+- **Beats HotSpot JVM across every measured throughput workload**: Oracle GraalVM (`G1` + full
+  FUSE/WebDAV PGO + `-O3`) overtakes HotSpot JVM 25 on FUSE sequential read (**+8.0%** at 1.07 vs
+  3.18 cores), FUSE 8-stream parallel read (**+5.2%**), FUSE 8-stream parallel write (**+16.0%**),
+  and WebDAV 8-stream parallel GET (**+9.9%**, **+25.6%** over GraalVM CE `-O2`), while keeping
+  47× faster `--version` startup, 3.7× faster mount ready, and 44–67% lower peak RSS.
+- **PGO cuts `-O3` binary bloat in half**: `-O3` without PGO doubles the executable to 89.8 MiB;
+  adding PGO shrinks it to **42.1 MiB** (smaller than GraalVM CE `-O2` at 44.9 MiB) by focusing
+  aggressive inlining on hot paths and compiling cold paths for size.
+- **FUSE training is mandatory when using PGO for FUSE workloads**: A WebDAV-only PGO profile
+  leaves `jfuse` and `fuse-nio-adapter` unprofiled (cold), regressing FUSE parallel read by
+  **-21%** (3483.6 vs 4421.0 MiB/s CE). Always build on a host with `/dev/fuse` + `CAP_SYS_ADMIN`,
+  supply a pre-collected FUSE profile via `NATIVE_PGO=...,fuse.iprof`, or set `NATIVE_PGO=off`.
+- **G1 vs Serial GC tradeoff**: Switching from Serial GC to `--gc=G1` lifts WebDAV 8-stream GET
+  by **+49%** (5898.6 vs 3965.6 MiB/s) and FUSE sequential read by **+10.5%**, at the cost of
+  higher peak RSS under 8-stream FUSE load (344 vs 159 MiB, still 44% below HotSpot JVM's 619 MiB),
+  +4.4 MiB binary size, and a runtime dependency on `libstdc++.so.6`. Memory-constrained hosts can
+  opt back into Serial GC with `NATIVE_GC=serial` while keeping Oracle `-O3` and PGO.
+
+### Earlier three-host baseline (GraalVM CE 25.0.2, `-O2`, Serial GC, no PGO)
+
+Prior to switching `build_native.sh` to Oracle GraalVM (GFTC) + `--gc=G1` + `--pgo` + `-O3`, the
+JDK 25 prototype was measured with GraalVM CE 25.0.2 and `libfuse 3.16.2` across three hosts
+(`x86_64` Xeon, `aarch64` Neoverse-N1, and Apple Silicon VM). The `x86_64` Xeon and `aarch64`
+Neoverse-N1 hosts have not yet been re-benchmarked with Oracle GraalVM.
 
 ### 1. Linux `x86_64` — 2 vCPU Intel Xeon Gold 6148, 7.8 GiB RAM (`-march=haswell`)
 
@@ -260,18 +352,36 @@ Key takeaways:
 
 ## Known limitations
 
+- **Oracle GraalVM (GFTC) license vs open-source CE**: The default `--gc=G1` and `--pgo` flags
+  require Oracle GraalVM, distributed under the GraalVM Free Terms and Conditions (GFTC — free for
+  development, production, and zero-fee redistribution, but not an OSI-approved open-source
+  license). Downstream builds that require a strictly GPLv2+CE toolchain can still build with
+  GraalVM CE by setting `NATIVE_GC=serial NATIVE_PGO=off NATIVE_OPT=-O2`.
+- **Platform support for `--gc=G1`**: Oracle GraalVM supports G1 GC on Linux (`x86_64`, `aarch64`)
+  and macOS (`arm64`); Windows and macOS `x86_64` fall back to Serial GC. On Linux, `--gc=G1`
+  adds a build-time dependency on `libstdc++-dev` (`g++`) and a runtime dependency on
+  `libstdc++.so.6`, and raises peak RSS under heavy parallel FUSE load relative to Serial GC
+  (344 vs 159 MiB, still well below HotSpot JVM's 619 MiB; override with `NATIVE_GC=serial` on
+  tight-RAM hosts).
+- **PGO build resources and FUSE access**: The `--pgo-instrument` stage peaks at ~7.5 GiB RSS and
+  needs `/dev/fuse` + `CAP_SYS_ADMIN` during build time to profile `LinuxFuseMountProvider`.
+  Building with `NATIVE_PGO=auto` on an unprivileged host without `/dev/fuse` collects only a
+  WebDAV profile and regresses FUSE read throughput (-21%); either supply a FUSE `.iprof` via
+  `NATIVE_PGO=<paths>` or set `NATIVE_PGO=off`.
 - On `libfuse 3.2–3.11` (prior to `fuse_loop_cfg_create()`, e.g. RHEL 9's `fuse3-libs` 3.10.2),
   idle FUSE worker pthreads are destroyed above `max_idle_threads`, and SubstrateVM 25 does not
   automatically detach exiting foreign pthreads after an FFM upcall. Check your installed `libfuse`
   version (via your package manager or `fusermount3 --version`) and pass `-mop -s` or raise
   `max_idle_threads` on `< 3.12` hosts with bursty thread churn. On `libfuse >= 3.12` workers are
   kept alive until unmount (`max_idle_threads=-1` by default), avoiding thread churn.
-- Per-core AArch64 AES-GCM throughput trails HotSpot C2 because GraalVM CE 25 registers separate
-  `CounterModeAES` and `GHASHProcessBlocks` stubs rather than HotSpot's stitched AES-GCM intrinsic,
-  and GraalVM CE uses single-threaded Serial GC without PGO.
-- The image is 59–62 MB, ~8 MB of which exists only to make the optional FUSE path reachable.
-  Dropping the jfuse reachability entries yields a ~37 MB binary that can do everything except
-  FUSE.
+- On older or memory-bandwidth-limited AArch64 cores (e.g. Neoverse-N1 under GraalVM CE 25.0.2),
+  single-core AES-GCM throughput depended on separate `CounterModeAES` and `GHASHProcessBlocks`
+  stubs rather than HotSpot C2's stitched AArch64 AES-GCM intrinsic; the Oracle GraalVM
+  `G1 + PGO + O3` toolchain has been verified on Apple Silicon Linux `aarch64` (where it beats
+  HotSpot JVM on all tested workloads) and has not yet been re-measured on Neoverse-N1 or Xeon.
+- The image is ~42 MiB with Oracle `G1 + PGO + O3` (~38 MiB with `NATIVE_GC=serial`, ~45 MiB with
+  CE `-O2`, or ~90 MiB if `-O3` is used without PGO); ~8 MiB exists only to make the optional FUSE
+  path reachable. Dropping the jfuse reachability entries yields a smaller WebDAV-only binary.
 - Native Image still keeps the `java.security` providers, so the binary is not hardened
   against memory forensics in the way a Rust implementation could be; decrypted data lives in
   ordinary heap. That limitation is inherited from the Java design, not introduced by AOT.

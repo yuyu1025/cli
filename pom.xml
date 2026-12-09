@@ -288,7 +288,7 @@
 	</build>
 
 	<profiles>
-		<!-- GraalVM Native Image build: ./mvnw -Pnative package -->
+		<!-- Oracle GraalVM (GFTC) Native Image build: ./mvnw -Pnative package -->
 		<profile>
 			<id>native</id>
 			<build>
